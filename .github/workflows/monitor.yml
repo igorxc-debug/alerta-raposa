@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: "3.12"
 
-            - name: Descobrir CHAT_ID do Telegram
+      - name: Descobrir CHAT_ID do Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         run: |
