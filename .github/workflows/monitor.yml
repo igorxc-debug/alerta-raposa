@@ -24,35 +24,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Testar envio Telegram
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          python - <<'PY'
-          import os
-          import json
-          import urllib.request
-
-          token = os.environ["TELEGRAM_BOT_TOKEN"]
-          chat_id = os.environ["TELEGRAM_CHAT_ID"]
-
-          url = f"https://api.telegram.org/bot{token}/sendMessage"
-
-          dados = {
-              "chat_id": chat_id,
-              "text": "🦊💙 Alerta Raposa conectado! Teste de comunicação realizado com sucesso."
-          }
-
-          requisicao = urllib.request.Request(
-              url,
-              data=json.dumps(dados).encode("utf-8"),
-              headers={"Content-Type": "application/json"}
-          )
-
-          with urllib.request.urlopen(requisicao) as resposta:
-              print(resposta.read().decode("utf-8"))
-          PY
+      
 
       - name: Executar monitor
         env:
