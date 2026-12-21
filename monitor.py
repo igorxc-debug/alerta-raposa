@@ -1,9 +1,10 @@
 
 import json
+import os
 import urllib.request
 import urllib.parse
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
 PROJECT = "cruzeiro-e553e"
@@ -52,7 +53,6 @@ def consultar_firestore():
             params["pageToken"] = page_token
 
         url = URL + "?" + urllib.parse.urlencode(params)
-
         request = urllib.request.Request(
             url,
             headers={"User-Agent": "Alerta-Raposa/1.0"}
@@ -93,6 +93,63 @@ def converter_data(valor):
     return data.astimezone(BRASILIA)
 
 
+def enviar_telegram(mensagem):
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+
+    dados = {
+        "chat_id": chat_id,
+        "text": mensagem
+    }
+
+    requisicao = urllib.request.Request(
+        url,
+        data=json.dumps(dados).encode("utf-8"),
+        headers={"Content-Type": "application/json"}
+    )
+
+    with urllib.request.urlopen(requisicao, timeout=30) as resposta:
+        resultado = json.loads(resposta.read().decode("utf-8"))
+
+    if not resultado.get("ok"):
+        raise RuntimeError("Telegram não confirmou o envio.")
+
+    print("Mensagem enviada ao Telegram.")
+
+
+def mensagem_novo_produto(produto):
+    inicio = converter_data(produto["inicio_utc"])
+
+    abertura = (
+        inicio.strftime("%d/%m/%Y às %H:%M")
+        if inicio else "Não informada"
+    )
+
+    return (
+        "🦊💙 ALERTA RAPOSA — NOVO PRODUTO!\n\n"
+        f"🎁 {produto['nome']}\n"
+        f"⭐ Estrelas: {produto['estrelas']}\n"
+        f"🕒 Abertura: {abertura}\n"
+        f"👤 Limite por sócio: {produto['limite_por_socio']}\n"
+        f"🆔 ID: {produto['id']}"
+    )
+
+
+def mensagem_abertura(produto):
+    inicio = converter_data(produto["inicio_utc"])
+
+    return (
+        "⏰🦊 ALERTA RAPOSA — ABERTURA EM ATÉ 5 MINUTOS!\n\n"
+        f"🎁 {produto['nome']}\n"
+        f"⭐ Estrelas: {produto['estrelas']}\n"
+        f"🕒 Abertura: {inicio.strftime('%d/%m/%Y às %H:%M:%S')}\n"
+        f"🆔 ID: {produto['id']}\n\n"
+        "Prepare-se para o resgate!"
+    )
+
+
 def extrair_produto(documento):
     campos = {
         chave: decode_value(valor)
@@ -119,8 +176,6 @@ def extrair_produto(documento):
         "estrelas": campos.get("Points__c"),
         "inicio_utc": campos.get("StartDate__c"),
         "fim_utc": campos.get("EndDate__c"),
-        "inicio_brasilia": campos.get("StartDate__c"),
-        "fim_brasilia": campos.get("EndDate__c"),
         "limite_por_socio": campos.get("LimitUser__c"),
         "quantidade_cadastrada": quantidade if registros else None,
         "criado_em": documento.get("createTime"),
@@ -129,19 +184,19 @@ def extrair_produto(documento):
 
 
 def main():
-    agora = datetime.now(timezone.utc)
-    agora_brasilia = agora.astimezone(BRASILIA)
+    agora = datetime.now(timezone.utc).astimezone(BRASILIA)
 
     print("=" * 55)
     print("       ALERTA RAPOSA - MONITOR DE PRODUTOS")
     print("=" * 55)
-    print("Horário de Brasília:", agora_brasilia.strftime("%d/%m/%Y %H:%M:%S"))
+    print("Horário de Brasília:", agora.strftime("%d/%m/%Y %H:%M:%S"))
 
     documentos = consultar_firestore()
     produtos = []
 
     for documento in documentos:
         produto = extrair_produto(documento)
+
         if produto:
             inicio = converter_data(produto["inicio_utc"])
             fim = converter_data(produto["fim_utc"])
@@ -159,28 +214,60 @@ def main():
     primeira_execucao = estado is None
 
     if primeira_execucao:
-        estado = {"known_ids": []}
+        estado = {
+            "known_ids": [],
+            "immediate_alerted": [],
+            "preopen_alerted": []
+        }
 
-    conhecidos = set(estado.get("known_ids", []))
+    estado.setdefault("known_ids", [])
+    estado.setdefault("immediate_alerted", [])
+    estado.setdefault("preopen_alerted", [])
+
+    conhecidos = set(estado["known_ids"])
+    alertas_imediatos = set(estado["immediate_alerted"])
+    alertas_abertura = set(estado["preopen_alerted"])
+
     novos = []
-
-    for produto in produtos:
-        if produto["id"] not in conhecidos:
-            novos.append(produto)
-            conhecidos.add(produto["id"])
-
-    estado["known_ids"] = sorted(conhecidos)
-    salvar_estado(estado)
-
     futuros = []
 
     for produto in produtos:
+        produto_id = produto["id"]
         inicio = converter_data(produto["inicio_utc"])
         fim = converter_data(produto["fim_utc"])
 
-        if inicio and inicio > agora_brasilia:
-            if fim is None or fim > agora_brasilia:
-                futuros.append(produto)
+        if inicio and inicio > agora and (fim is None or fim > agora):
+            futuros.append(produto)
+
+        if produto_id not in conhecidos:
+            if not primeira_execucao:
+                enviar_telegram(mensagem_novo_produto(produto))
+                alertas_imediatos.add(produto_id)
+                novos.append(produto)
+
+            conhecidos.add(produto_id)
+
+    # Aviso antecipado: quando faltar até 5 minutos para abrir.
+    for produto in produtos:
+        produto_id = produto["id"]
+        inicio = converter_data(produto["inicio_utc"])
+        fim = converter_data(produto["fim_utc"])
+
+        if not inicio or produto_id in alertas_abertura:
+            continue
+
+        faltam = inicio - agora
+
+        if timedelta(0) < faltam <= timedelta(minutes=5):
+            if fim is None or fim > agora:
+                enviar_telegram(mensagem_abertura(produto))
+                alertas_abertura.add(produto_id)
+
+    estado["known_ids"] = sorted(conhecidos)
+    estado["immediate_alerted"] = sorted(alertas_imediatos)
+    estado["preopen_alerted"] = sorted(alertas_abertura)
+
+    salvar_estado(estado)
 
     with OUTPUT_FILE.open("w", encoding="utf-8") as arquivo:
         json.dump(produtos, arquivo, ensure_ascii=False, indent=2)
@@ -191,8 +278,8 @@ def main():
     print(f"Produtos com abertura futura: {len(futuros)}")
 
     if primeira_execucao:
-        print("\nPRIMEIRA EXECUÇÃO: cadastro inicial do histórico.")
-        print("Os produtos futuros abaixo serão exibidos para conferência.")
+        print("\nPrimeira execução: cadastro inicial do histórico.")
+        print("Nenhum alerta antigo foi enviado.")
 
     print("\n========== PRODUTOS COM ABERTURA FUTURA ==========")
 
@@ -206,12 +293,6 @@ def main():
         print("Abertura:", inicio.strftime("%d/%m/%Y %H:%M:%S"))
         print("Limite por sócio:", produto["limite_por_socio"])
         print("Quantidade cadastrada:", produto["quantidade_cadastrada"])
-
-    if novos and not primeira_execucao:
-        print("\n========== NOVOS PRODUTOS DETECTADOS ==========")
-
-        for produto in novos:
-            print("-", produto["nome"], "| ID:", produto["id"])
 
     print("\nHistórico atualizado em:", STATE_FILE)
     print("Diagnóstico salvo em:", OUTPUT_FILE)
