@@ -1,7 +1,10 @@
 
 import json
 import urllib.request
-import urllib.error
+import urllib.parse
+from pathlib import Path
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 PROJECT = "cruzeiro-e553e"
 COLLECTION = "Reward"
@@ -11,9 +14,12 @@ URL = (
     f"/databases/(default)/documents/{COLLECTION}"
 )
 
+STATE_FILE = Path("data/seen_rewards.json")
+OUTPUT_FILE = Path("diagnostico_reward.json")
+BRASILIA = ZoneInfo("America/Sao_Paulo")
+
 
 def decode_value(value):
-    """Converte os tipos de valores do Firestore para Python."""
     if not isinstance(value, dict):
         return value
 
@@ -35,91 +41,185 @@ def decode_value(value):
     return value
 
 
-def get_documents():
-    documents = []
+def consultar_firestore():
+    documentos = []
     page_token = None
 
     while True:
-        url = URL + "?pageSize=1000"
+        params = {"pageSize": 1000}
 
         if page_token:
-            url += "&pageToken=" + page_token
+            params["pageToken"] = page_token
+
+        url = URL + "?" + urllib.parse.urlencode(params)
 
         request = urllib.request.Request(
             url,
             headers={"User-Agent": "Alerta-Raposa/1.0"}
         )
 
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = json.loads(response.read().decode("utf-8"))
+        with urllib.request.urlopen(request, timeout=40) as response:
+            dados = json.loads(response.read().decode("utf-8"))
 
-        documents.extend(data.get("documents", []))
-        page_token = data.get("nextPageToken")
+        documentos.extend(dados.get("documents", []))
+        page_token = dados.get("nextPageToken")
 
         if not page_token:
             break
 
-    return documents
+    return documentos
+
+
+def carregar_estado():
+    if not STATE_FILE.exists():
+        return None
+
+    with STATE_FILE.open("r", encoding="utf-8") as arquivo:
+        return json.load(arquivo)
+
+
+def salvar_estado(estado):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+    with STATE_FILE.open("w", encoding="utf-8") as arquivo:
+        json.dump(estado, arquivo, ensure_ascii=False, indent=2)
+
+
+def converter_data(valor):
+    if not valor:
+        return None
+
+    data = datetime.fromisoformat(valor.replace("Z", "+00:00"))
+    return data.astimezone(BRASILIA)
+
+
+def extrair_produto(documento):
+    campos = {
+        chave: decode_value(valor)
+        for chave, valor in documento.get("fields", {}).items()
+    }
+
+    if campos.get("IsActive") is not True:
+        return None
+
+    if campos.get("DisplaySection__c") != "Produtos":
+        return None
+
+    itens = campos.get("ProductItems__r") or {}
+    registros = itens.get("records") or []
+
+    quantidade = sum(
+        int(item.get("Quantity__c") or 0)
+        for item in registros
+    )
+
+    return {
+        "id": documento["name"].split("/")[-1],
+        "nome": campos.get("Name"),
+        "estrelas": campos.get("Points__c"),
+        "inicio_utc": campos.get("StartDate__c"),
+        "fim_utc": campos.get("EndDate__c"),
+        "inicio_brasilia": campos.get("StartDate__c"),
+        "fim_brasilia": campos.get("EndDate__c"),
+        "limite_por_socio": campos.get("LimitUser__c"),
+        "quantidade_cadastrada": quantidade if registros else None,
+        "criado_em": documento.get("createTime"),
+        "atualizado_em": documento.get("updateTime"),
+    }
 
 
 def main():
+    agora = datetime.now(timezone.utc)
+    agora_brasilia = agora.astimezone(BRASILIA)
+
     print("=" * 55)
-    print("       ALERTA RAPOSA - DIAGNOSTICO FIRESTORE")
+    print("       ALERTA RAPOSA - MONITOR DE PRODUTOS")
     print("=" * 55)
+    print("Horário de Brasília:", agora_brasilia.strftime("%d/%m/%Y %H:%M:%S"))
 
-    documents = get_documents()
+    documentos = consultar_firestore()
+    produtos = []
 
-    print(f"\nDocumentos encontrados: {len(documents)}")
+    for documento in documentos:
+        produto = extrair_produto(documento)
+        if produto:
+            inicio = converter_data(produto["inicio_utc"])
+            fim = converter_data(produto["fim_utc"])
 
-    products = []
+            produto["inicio_brasilia"] = (
+                inicio.isoformat() if inicio else None
+            )
+            produto["fim_brasilia"] = (
+                fim.isoformat() if fim else None
+            )
 
-    for document in documents:
-        fields = {
-            key: decode_value(value)
-            for key, value in document.get("fields", {}).items()
-        }
+            produtos.append(produto)
 
-        if fields.get("IsActive") is not True:
-            continue
+    estado = carregar_estado()
+    primeira_execucao = estado is None
 
-        if fields.get("DisplaySection__c") != "Produtos":
-            continue
+    if primeira_execucao:
+        estado = {"known_ids": []}
 
-        product = {
-            "id": document["name"].split("/")[-1],
-            "nome": fields.get("Name"),
-            "nome_completo": fields.get("FullName__c"),
-            "estrelas": fields.get("Points__c"),
-            "ativo": fields.get("IsActive"),
-            "secao": fields.get("DisplaySection__c"),
-            "inicio": fields.get("StartDate__c"),
-            "fim": fields.get("EndDate__c"),
-            "limite_por_socio": fields.get("LimitUser__c"),
-            "ultima_atualizacao": fields.get("LastModifiedTimestamp"),
-            "criado_em": document.get("createTime"),
-            "atualizado_em": document.get("updateTime"),
-            "itens": fields.get("ProductItems__r")
-        }
+    conhecidos = set(estado.get("known_ids", []))
+    novos = []
 
-        products.append(product)
+    for produto in produtos:
+        if produto["id"] not in conhecidos:
+            novos.append(produto)
+            conhecidos.add(produto["id"])
 
-    print(f"\nProdutos ativos encontrados: {len(products)}")
+    estado["known_ids"] = sorted(conhecidos)
+    salvar_estado(estado)
 
-    for product in products:
-        print("\n" + "-" * 55)
-        print(json.dumps(product, ensure_ascii=False, indent=2))
+    futuros = []
 
-    with open("diagnostico_reward.json", "w", encoding="utf-8") as file:
-        json.dump(products, file, ensure_ascii=False, indent=2)
+    for produto in produtos:
+        inicio = converter_data(produto["inicio_utc"])
+        fim = converter_data(produto["fim_utc"])
 
-    print("\nDiagnóstico salvo em diagnostico_reward.json")
+        if inicio and inicio > agora_brasilia:
+            if fim is None or fim > agora_brasilia:
+                futuros.append(produto)
+
+    with OUTPUT_FILE.open("w", encoding="utf-8") as arquivo:
+        json.dump(produtos, arquivo, ensure_ascii=False, indent=2)
+
+    print(f"\nDocumentos consultados: {len(documentos)}")
+    print(f"Produtos ativos na seção Produtos: {len(produtos)}")
+    print(f"Novos IDs nesta execução: {len(novos)}")
+    print(f"Produtos com abertura futura: {len(futuros)}")
+
+    if primeira_execucao:
+        print("\nPRIMEIRA EXECUÇÃO: cadastro inicial do histórico.")
+        print("Os produtos futuros abaixo serão exibidos para conferência.")
+
+    print("\n========== PRODUTOS COM ABERTURA FUTURA ==========")
+
+    for produto in futuros:
+        inicio = converter_data(produto["inicio_utc"])
+
+        print("\n----------------------------------------")
+        print("Produto:", produto["nome"])
+        print("ID:", produto["id"])
+        print("Estrelas:", produto["estrelas"])
+        print("Abertura:", inicio.strftime("%d/%m/%Y %H:%M:%S"))
+        print("Limite por sócio:", produto["limite_por_socio"])
+        print("Quantidade cadastrada:", produto["quantidade_cadastrada"])
+
+    if novos and not primeira_execucao:
+        print("\n========== NOVOS PRODUTOS DETECTADOS ==========")
+
+        for produto in novos:
+            print("-", produto["nome"], "| ID:", produto["id"])
+
+    print("\nHistórico atualizado em:", STATE_FILE)
+    print("Diagnóstico salvo em:", OUTPUT_FILE)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except urllib.error.HTTPError as error:
-        print(f"Erro HTTP: {error.code}")
-        print(error.read().decode("utf-8"))
-    except Exception as error:
-        print(f"Erro: {error}")
+    except Exception as erro:
+        print("ERRO NO MONITOR:", str(erro))
+        raise
