@@ -5,7 +5,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: alerta-raposa-monitor
+  cancel-in-progress: false
 
 jobs:
   monitor:
@@ -20,10 +24,22 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Executar diagnostico
+      - name: Executar monitor
         run: python monitor.py
 
-      - name: Salvar resultado
+      - name: Preservar historico de produtos
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/seen_rewards.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Atualiza historico de produtos"
+            git push
+          else
+            echo "Historico sem alteracoes."
+          fi
+
+      - name: Salvar diagnostico
         if: always()
         uses: actions/upload-artifact@v4
         with:
