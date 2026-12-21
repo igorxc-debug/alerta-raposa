@@ -183,6 +183,106 @@ def extrair_produto(documento):
     }
 
 
+
+def processar_comandos_telegram(produtos, estado, agora):
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id_autorizado = str(os.environ["TELEGRAM_CHAT_ID"])
+
+    offset = estado.get("telegram_update_offset")
+
+    parametros = {"timeout": 0}
+    if offset is not None:
+        parametros["offset"] = offset
+
+    url = (
+        f"https://api.telegram.org/bot{token}/getUpdates?"
+        + urllib.parse.urlencode(parametros)
+    )
+
+    with urllib.request.urlopen(url, timeout=30) as resposta:
+        dados = json.loads(resposta.read().decode("utf-8"))
+
+    if not dados.get("ok"):
+        raise RuntimeError("Não foi possível consultar os comandos do Telegram.")
+
+    for update in dados.get("result", []):
+        estado["telegram_update_offset"] = update["update_id"] + 1
+
+        mensagem = update.get("message", {})
+        chat = mensagem.get("chat", {})
+        chat_id = str(chat.get("id", ""))
+
+        if chat_id != chat_id_autorizado:
+            continue
+
+        texto = mensagem.get("text", "").split("@")[0].strip().lower()
+
+        if texto in ("/ajuda", "/help"):
+            resposta = (
+                "🦊💙 ALERTA RAPOSA — COMANDOS\n\n"
+                "/status - Situação do monitor\n"
+                "/ultimos - Últimos produtos encontrados\n"
+                "/ajuda - Lista de comandos"
+            )
+
+        elif texto == "/status":
+            resposta = (
+                "🦊💙 ALERTA RAPOSA — STATUS\n\n"
+                "✅ Monitor executado nesta verificação.\n"
+                f"🕒 Horário: {agora.strftime('%d/%m/%Y %H:%M:%S')}\n"
+                f"🎁 Produtos ativos: {len(produtos)}\n"
+                "☁️ Monitoramento pelo GitHub Actions."
+            )
+
+        elif texto == "/ultimos":
+            recentes = sorted(
+                produtos,
+                key=lambda p: p.get("criado_em") or "",
+                reverse=True
+            )[:5]
+
+            if recentes:
+                linhas = ["🦊💙 ÚLTIMOS PRODUTOS CADASTRADOS\n"]
+
+                for produto in recentes:
+                    inicio = converter_data(produto.get("inicio_utc"))
+                    abertura = (
+                        inicio.strftime("%d/%m/%Y %H:%M")
+                        if inicio else "Não informada"
+                    )
+
+                    linhas.append(
+                        f"🎁 {produto.get('nome')}\n"
+                        f"⭐ {produto.get('estrelas')} estrelas\n"
+                        f"🕒 Abertura: {abertura}\n"
+                    )
+
+                resposta = "\n".join(linhas)
+            else:
+                resposta = "Nenhum produto encontrado."
+
+        else:
+            continue
+
+        enviar = {
+            "chat_id": chat_id,
+            "text": resposta
+        }
+
+        requisicao = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=json.dumps(enviar).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+
+        with urllib.request.urlopen(requisicao, timeout=30) as retorno:
+            resultado = json.loads(retorno.read().decode("utf-8"))
+
+        if not resultado.get("ok"):
+            raise RuntimeError("Falha ao responder ao comando do Telegram.")
+
+        print(f"Comando respondido: {texto}")
+
 def main():
     agora = datetime.now(timezone.utc).astimezone(BRASILIA)
 
@@ -263,6 +363,7 @@ def main():
                 enviar_telegram(mensagem_abertura(produto))
                 alertas_abertura.add(produto_id)
 
+    processar_comandos_telegram(produtos, estado, agora)    
     estado["known_ids"] = sorted(conhecidos)
     estado["immediate_alerted"] = sorted(alertas_imediatos)
     estado["preopen_alerted"] = sorted(alertas_abertura)
