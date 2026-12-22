@@ -184,7 +184,7 @@ def extrair_produto(documento):
 
 
 
-def processar_comandos_telegram(produtos, estado, agora):
+def processar_comandos_telegram(produtos, estado, agora, novos):
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     chat_id_autorizado = str(os.environ["TELEGRAM_CHAT_ID"])
 
@@ -251,6 +251,7 @@ def processar_comandos_telegram(produtos, estado, agora):
                     "🦊💙 ALERTA RAPOSA — STATUS\n\n"
                     "✅ Monitor consultado nesta verificação.\n"
                     f"🕒 Horário: {agora.strftime('%d/%m/%Y %H:%M:%S')}\n"
+                    f"🆕 Novos produtos encontrados nesta verificação: {len(novos)}\n"
                     f"📦 Produtos cadastrados como ativos no Firestore: {len(produtos)}\n"
                     f"{proxima_linha}\n\n"
                     "☁️ Monitoramento pelo GitHub Actions."
@@ -385,7 +386,7 @@ def main():
                 enviar_telegram(mensagem_abertura(produto))
                 alertas_abertura.add(produto_id)
 
-    processar_comandos_telegram(produtos, estado, agora)    
+    processar_comandos_telegram(produtos, estado, agora, novos)  
     estado["known_ids"] = sorted(conhecidos)
     estado["immediate_alerted"] = sorted(alertas_imediatos)
     estado["preopen_alerted"] = sorted(alertas_abertura)
