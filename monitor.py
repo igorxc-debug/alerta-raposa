@@ -151,21 +151,39 @@ def extrair_produto(document):
         "quantidade_cadastrada": quantity if records else None,
         "criado_em": document.get("createTime"),
         "atualizado_em": document.get("updateTime"),
+        "imagem": fields.get("ImageUrl__c") or fields.get("ModalImageUrl__c"),
     }
 
 
-def enviar_telegram(text, chat_ids=None):
+def enviar_telegram(text, chat_ids=None, imagem=None):
+    """Envia foto com legenda quando há URL; se falhar, envia texto normalmente."""
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     recipients = chat_ids or get_chat_ids()
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
     for chat_id in recipients:
-        payload = {"chat_id": chat_id, "text": text}
-        http_json(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            timeout=30,
-            headers={"Content-Type": "application/json"},
-        )
+        enviado_com_foto = False
+        if imagem:
+            try:
+                http_json(
+                    f"https://api.telegram.org/bot{token}/sendPhoto",
+                    data=json.dumps({
+                        "chat_id": chat_id,
+                        "photo": imagem,
+                        "caption": text[:1024],
+                    }, ensure_ascii=False).encode("utf-8"),
+                    timeout=30,
+                    headers={"Content-Type": "application/json"},
+                    retries=1,
+                )
+                enviado_com_foto = True
+            except Exception as exc:
+                print(f"Não foi possível enviar a foto; enviando texto: {exc}")
+        if not enviado_com_foto:
+            http_json(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data=json.dumps({"chat_id": chat_id, "text": text}, ensure_ascii=False).encode("utf-8"),
+                timeout=30,
+                headers={"Content-Type": "application/json"},
+            )
     print(f"Mensagem enviada para {len(recipients)} chat(s).")
 
 
@@ -223,7 +241,7 @@ def processar_snapshot(documents, state, first_run=False):
 
         if product_id not in known:
             if not first_run:
-                enviar_telegram(mensagem_novo_produto(product))
+                enviar_telegram(mensagem_novo_produto(product), imagem=product.get("imagem"))
                 new_products.append(product)
             known.add(product_id)
         elif old_start is not None and start_raw != old_start:
@@ -245,7 +263,7 @@ def processar_snapshot(documents, state, first_run=False):
         end = converter_data(product.get("fim_utc"))
         if (start and now < start <= now + timedelta(minutes=OPENING_REMINDER_MINUTES)
                 and product_id not in opening_alerted and (end is None or end > now)):
-            enviar_telegram(mensagem_abertura(product))
+            enviar_telegram(mensagem_abertura(product), imagem=product.get("imagem"))
             opening_alerted.add(product_id)
 
     state["known_ids"] = sorted(known)
@@ -301,17 +319,20 @@ def processar_comando(text, products, state):
     if command == "/ultimos":
         recent = sorted(products, key=lambda p: p.get("criado_em") or "", reverse=True)[:5]
         if not recent:
-            return "Nenhum produto encontrado."
-        lines = ["🦊💙 ÚLTIMOS PRODUTOS CADASTRADOS\n"]
-        for product in recent:
+            return [("Nenhum produto encontrado.", None)]
+        messages = []
+        for index, product in enumerate(recent, start=1):
             start = converter_data(product.get("inicio_utc"))
-            opening = start.strftime("%d/%m/%Y %H:%M") if start else "Não informada"
-            lines.append(
+            opening = start.strftime("%d/%m/%Y às %H:%M") if start else "Não informada"
+            caption = (
+                f"🦊💙 ÚLTIMOS PRODUTOS — {index}/{len(recent)}\n\n"
                 f"🎁 {product.get('nome')}\n"
-                f"⭐ {product.get('estrelas')} estrelas\n"
+                f"⭐ Estrelas: {product.get('estrelas')}\n"
                 f"🕒 Abertura: {opening}\n"
+                f"🆔 ID: {product.get('id')}"
             )
-        return "\n".join(lines)
+            messages.append((caption, product.get("imagem")))
+        return messages
     return None
 
 
@@ -430,7 +451,11 @@ def main():
                 text = message.get("text") or ""
                 response = processar_comando(text, products, state)
                 if response:
-                    enviar_telegram(response, [chat_id])
+                    if isinstance(response, list):
+                        for caption, photo_url in response:
+                            enviar_telegram(caption, [chat_id], imagem=photo_url)
+                    else:
+                        enviar_telegram(response, [chat_id])
             if updates:
                 salvar_estado(state)
         except Exception as exc:
