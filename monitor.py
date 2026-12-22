@@ -347,7 +347,7 @@ def main():
 
             conhecidos.add(produto_id)
 
-    # Aviso antecipado: quando faltar até 5 minutos para abrir.
+    # Aviso antecipado: quando faltar até 30 minutos para abrir.
     for produto in produtos:
         produto_id = produto["id"]
         inicio = converter_data(produto["inicio_utc"])
@@ -358,7 +358,7 @@ def main():
 
         faltam = inicio - agora
 
-        if timedelta(0) < faltam <= timedelta(minutes=5):
+        if timedelta(0) < faltam <= timedelta(minutes=30):
             if fim is None or fim > agora:
                 enviar_telegram(mensagem_abertura(produto))
                 alertas_abertura.add(produto_id)
