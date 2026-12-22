@@ -406,13 +406,18 @@
     "01tSG00000V3ocj",
     "01tSG00000V3q6f",
     "01tSG00000V3rIr",
-    "01tSG00000V3ySP"
+    "01tSG00000V3ySP",
+    "01tSG00000V4c01",
+    "01tSG00000V4fSX"
   ],
-  "immediate_alerted": [],
+  "immediate_alerted": [
+    "01tSG00000V4c01",
+    "01tSG00000V4fSX"
+  ],
   "preopen_alerted": [
     "01tSG00000V3rIr",
     "01tSG00000V3ySP"
   ],
-  "telegram_update_offset": 255257022,
-  "ultimo_heartbeat": "2026-12-22T08:17:41.075907-03:00"
+  "telegram_update_offset": 255257023,
+  "ultimo_heartbeat": "2026-12-22T09:29:12.728215-03:00"
 }
