@@ -350,6 +350,7 @@ def main():
     conhecidos = set(estado["known_ids"])
     alertas_imediatos = set(estado["immediate_alerted"])
     alertas_abertura = set(estado["preopen_alerted"])
+    estado.setdefault("ultimo_heartbeat", None)
 
     novos = []
     futuros = []
@@ -391,6 +392,29 @@ def main():
     estado["immediate_alerted"] = sorted(alertas_imediatos)
     estado["preopen_alerted"] = sorted(alertas_abertura)
 
+    ultimo_heartbeat = estado.get("ultimo_heartbeat")
+
+    if ultimo_heartbeat:
+        try:
+            ultimo_heartbeat = datetime.fromisoformat(ultimo_heartbeat)
+        except (TypeError, ValueError):
+            ultimo_heartbeat = None
+
+    if (
+        ultimo_heartbeat is None
+        or agora - ultimo_heartbeat >= timedelta(minutes=40)
+    ):
+        mensagem = (
+            "🦊💙 ALERTA RAPOSA — MONITORAMENTO\n\n"
+            "✅ Execução concluída com sucesso.\n"
+            f"🕒 Última verificação: {agora.strftime('%d/%m/%Y às %H:%M:%S')}\n"
+            f"📦 Produtos ativos cadastrados: {len(produtos)}\n"
+            f"🆕 Novos produtos encontrados: {len(novos)}\n\n"
+            "🛡️ Monitoramento continua ativo!"
+        )
+
+        enviar_telegram(mensagem)
+        estado["ultimo_heartbeat"] = agora.isoformat()
     salvar_estado(estado)
 
     with OUTPUT_FILE.open("w", encoding="utf-8") as arquivo:
