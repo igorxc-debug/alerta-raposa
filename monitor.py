@@ -226,13 +226,35 @@ def processar_comandos_telegram(produtos, estado, agora):
             )
 
         elif texto == "/status":
-            resposta = (
-                "🦊💙 ALERTA RAPOSA — STATUS\n\n"
-                "✅ Monitor executado nesta verificação.\n"
-                f"🕒 Horário: {agora.strftime('%d/%m/%Y %H:%M:%S')}\n"
-                f"🎁 Produtos ativos: {len(produtos)}\n"
-                "☁️ Monitoramento pelo GitHub Actions."
-            )
+                proximos = []
+
+                for produto in produtos:
+                    inicio = converter_data(produto["inicio_utc"])
+                    fim = converter_data(produto["fim_utc"])
+
+                    if inicio and inicio > agora and (fim is None or fim > agora):
+                        proximos.append(produto)
+
+                proximos.sort(key=lambda p: converter_data(p["inicio_utc"]))
+
+                if proximos:
+                    proximo = proximos[0]
+                    abertura = converter_data(proximo["inicio_utc"])
+                    proxima_linha = (
+                        f"🎁 Próxima abertura: {proximo['nome']}\n"
+                        f"🕒 {abertura.strftime('%d/%m/%Y às %H:%M')}"
+                    )
+                else:
+                    proxima_linha = "📅 Nenhuma abertura futura identificada."
+
+                resposta = (
+                    "🦊💙 ALERTA RAPOSA — STATUS\n\n"
+                    "✅ Monitor consultado nesta verificação.\n"
+                    f"🕒 Horário: {agora.strftime('%d/%m/%Y %H:%M:%S')}\n"
+                    f"📦 Produtos cadastrados como ativos no Firestore: {len(produtos)}\n"
+                    f"{proxima_linha}\n\n"
+                    "☁️ Monitoramento pelo GitHub Actions."
+                )
 
         elif texto == "/ultimos":
             recentes = sorted(
