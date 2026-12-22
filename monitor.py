@@ -1,454 +1,447 @@
-
 import json
 import os
-import urllib.request
+import sys
+import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
 PROJECT = "cruzeiro-e553e"
 COLLECTION = "Reward"
-
-URL = (
-    f"https://firestore.googleapis.com/v1/projects/{PROJECT}"
-    f"/databases/(default)/documents/{COLLECTION}"
-)
+BASE_URL = f"https://firestore.googleapis.com/v1/projects/{PROJECT}/databases/(default)/documents"
+LIST_URL = f"{BASE_URL}/{COLLECTION}"
+QUERY_URL = f"{BASE_URL}:runQuery"
 
 STATE_FILE = Path("data/seen_rewards.json")
 OUTPUT_FILE = Path("diagnostico_reward.json")
 BRASILIA = ZoneInfo("America/Sao_Paulo")
 
+POLL_SECONDS = int(os.getenv("INTERVALO_CONSULTA_SEGUNDOS", "60"))
+RUN_MINUTES = int(os.getenv("DURACAO_MINUTOS", "28"))
+HEARTBEAT_MINUTES = 40
+OPENING_REMINDER_MINUTES = 30
+TELEGRAM_LONG_POLL_SECONDS = 15
+
+
+def http_json(url, data=None, timeout=30, headers=None, retries=3):
+    """Requisições HTTP com tentativas para falhas temporárias."""
+    last_error = None
+    for attempt in range(retries):
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers=headers or {},
+            method="POST" if data is not None else "GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            if 400 <= exc.code < 500 and exc.code != 429:
+                raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+            last_error = RuntimeError(f"HTTP {exc.code}: {detail}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            last_error = RuntimeError(f"Falha temporária de conexão: {exc}")
+        if attempt < retries - 1:
+            delay = 2 * (attempt + 1)
+            print(f"Tentativa {attempt + 1}/{retries} falhou; nova tentativa em {delay}s.")
+            time.sleep(delay)
+    raise last_error or RuntimeError("Falha HTTP sem detalhe.")
+
 
 def decode_value(value):
     if not isinstance(value, dict):
         return value
-
-    for key in (
-        "stringValue", "integerValue", "doubleValue",
-        "booleanValue", "timestampValue", "nullValue"
-    ):
+    for key in ("stringValue", "integerValue", "doubleValue", "booleanValue",
+                "timestampValue", "nullValue"):
         if key in value:
-            return value[key]
-
+            raw = value[key]
+            if key == "integerValue":
+                return int(raw)
+            if key == "doubleValue":
+                return float(raw)
+            if key == "nullValue":
+                return None
+            return raw
     if "mapValue" in value:
-        fields = value["mapValue"].get("fields", {})
-        return {k: decode_value(v) for k, v in fields.items()}
-
+        return {k: decode_value(v) for k, v in value["mapValue"].get("fields", {}).items()}
     if "arrayValue" in value:
-        values = value["arrayValue"].get("values", [])
-        return [decode_value(v) for v in values]
-
+        return [decode_value(v) for v in value["arrayValue"].get("values", [])]
     return value
 
 
 def consultar_firestore():
-    documentos = []
-    page_token = None
-
-    while True:
-        params = {"pageSize": 1000}
-
-        if page_token:
-            params["pageToken"] = page_token
-
-        url = URL + "?" + urllib.parse.urlencode(params)
-        request = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Alerta-Raposa/1.0"}
-        )
-
-        with urllib.request.urlopen(request, timeout=40) as response:
-            dados = json.loads(response.read().decode("utf-8"))
-
-        documentos.extend(dados.get("documents", []))
-        page_token = dados.get("nextPageToken")
-
-        if not page_token:
-            break
-
-    return documentos
+    """Consulta somente documentos ativos; filtra a seção Produtos localmente."""
+    query = {
+        "structuredQuery": {
+            "from": [{"collectionId": COLLECTION}],
+            "where": {
+                "fieldFilter": {
+                    "field": {"fieldPath": "IsActive"},
+                    "op": "EQUAL",
+                    "value": {"booleanValue": True},
+                }
+            },
+        }
+    }
+    rows = http_json(
+        QUERY_URL,
+        data=json.dumps(query).encode("utf-8"),
+        timeout=45,
+        headers={"Content-Type": "application/json", "User-Agent": "Alerta-Raposa/2.0"},
+    )
+    docs = []
+    for row in rows:
+        doc = row.get("document")
+        if doc:
+            docs.append(doc)
+    return docs
 
 
 def carregar_estado():
     if not STATE_FILE.exists():
         return None
+    with STATE_FILE.open("r", encoding="utf-8") as file:
+        return json.load(file)
 
-    with STATE_FILE.open("r", encoding="utf-8") as arquivo:
-        return json.load(arquivo)
 
-
-def salvar_estado(estado):
+def salvar_estado(state):
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = STATE_FILE.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(state, file, ensure_ascii=False, indent=2)
+    temporary.replace(STATE_FILE)
 
-    with STATE_FILE.open("w", encoding="utf-8") as arquivo:
-        json.dump(estado, arquivo, ensure_ascii=False, indent=2)
 
-
-def converter_data(valor):
-    if not valor:
+def converter_data(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(BRASILIA)
+    except (ValueError, TypeError, AttributeError):
         return None
 
-    data = datetime.fromisoformat(valor.replace("Z", "+00:00"))
-    return data.astimezone(BRASILIA)
+
+def agora_brasilia():
+    return datetime.now(timezone.utc).astimezone(BRASILIA)
 
 
-def enviar_telegram(mensagem):
-    token = os.environ["TELEGRAM_BOT_TOKEN"]
-    chat_id = os.environ["TELEGRAM_CHAT_ID"]
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-
-    dados = {
-        "chat_id": chat_id,
-        "text": mensagem
-    }
-
-    requisicao = urllib.request.Request(
-        url,
-        data=json.dumps(dados).encode("utf-8"),
-        headers={"Content-Type": "application/json"}
-    )
-
-    with urllib.request.urlopen(requisicao, timeout=30) as resposta:
-        resultado = json.loads(resposta.read().decode("utf-8"))
-
-    if not resultado.get("ok"):
-        raise RuntimeError("Telegram não confirmou o envio.")
-
-    print("Mensagem enviada ao Telegram.")
-
-
-def mensagem_novo_produto(produto):
-    inicio = converter_data(produto["inicio_utc"])
-
-    abertura = (
-        inicio.strftime("%d/%m/%Y às %H:%M")
-        if inicio else "Não informada"
-    )
-
-    return (
-        "🦊💙 ALERTA RAPOSA — NOVO PRODUTO!\n\n"
-        f"🎁 {produto['nome']}\n"
-        f"⭐ Estrelas: {produto['estrelas']}\n"
-        f"🕒 Abertura: {abertura}\n"
-        f"👤 Limite por sócio: {produto['limite_por_socio']}\n"
-        f"🆔 ID: {produto['id']}"
-    )
-
-
-def mensagem_abertura(produto):
-    inicio = converter_data(produto["inicio_utc"])
-
-    return (
-        "⏰🦊 ALERTA RAPOSA — ABERTURA EM ATÉ 5 MINUTOS!\n\n"
-        f"🎁 {produto['nome']}\n"
-        f"⭐ Estrelas: {produto['estrelas']}\n"
-        f"🕒 Abertura: {inicio.strftime('%d/%m/%Y às %H:%M:%S')}\n"
-        f"🆔 ID: {produto['id']}\n\n"
-        "Prepare-se para o resgate!"
-    )
-
-
-def extrair_produto(documento):
-    campos = {
-        chave: decode_value(valor)
-        for chave, valor in documento.get("fields", {}).items()
-    }
-
-    if campos.get("IsActive") is not True:
+def extrair_produto(document):
+    fields = {key: decode_value(value) for key, value in document.get("fields", {}).items()}
+    if fields.get("IsActive") is not True:
+        return None
+    if fields.get("DisplaySection__c") != "Produtos":
         return None
 
-    if campos.get("DisplaySection__c") != "Produtos":
-        return None
-
-    itens = campos.get("ProductItems__r") or {}
-    registros = itens.get("records") or []
-
-    quantidade = sum(
-        int(item.get("Quantity__c") or 0)
-        for item in registros
-    )
+    related = fields.get("ProductItems__r") or {}
+    records = related.get("records") or [] if isinstance(related, dict) else []
+    quantity = sum(int(item.get("Quantity__c") or 0) for item in records if isinstance(item, dict))
 
     return {
-        "id": documento["name"].split("/")[-1],
-        "nome": campos.get("Name"),
-        "estrelas": campos.get("Points__c"),
-        "inicio_utc": campos.get("StartDate__c"),
-        "fim_utc": campos.get("EndDate__c"),
-        "limite_por_socio": campos.get("LimitUser__c"),
-        "quantidade_cadastrada": quantidade if registros else None,
-        "criado_em": documento.get("createTime"),
-        "atualizado_em": documento.get("updateTime"),
+        "id": document["name"].split("/")[-1],
+        "nome": fields.get("Name") or fields.get("FullName__c") or "(sem nome)",
+        "estrelas": fields.get("Points__c"),
+        "inicio_utc": fields.get("StartDate__c"),
+        "fim_utc": fields.get("EndDate__c"),
+        "limite_por_socio": fields.get("LimitUser__c"),
+        "quantidade_cadastrada": quantity if records else None,
+        "criado_em": document.get("createTime"),
+        "atualizado_em": document.get("updateTime"),
     }
 
 
-
-def processar_comandos_telegram(produtos, estado, agora, novos):
+def enviar_telegram(text, chat_ids=None):
     token = os.environ["TELEGRAM_BOT_TOKEN"]
-    chat_id_autorizado = str(os.environ["TELEGRAM_CHAT_ID"])
+    recipients = chat_ids or get_chat_ids()
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    for chat_id in recipients:
+        payload = {"chat_id": chat_id, "text": text}
+        http_json(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            timeout=30,
+            headers={"Content-Type": "application/json"},
+        )
+    print(f"Mensagem enviada para {len(recipients)} chat(s).")
 
-    offset = estado.get("telegram_update_offset")
 
-    parametros = {"timeout": 0}
-    if offset is not None:
-        parametros["offset"] = offset
+def get_chat_ids():
+    # Mantém compatibilidade com o Secret atual e permite adicionar mais chats depois.
+    raw = os.getenv("TELEGRAM_CHAT_IDS") or os.getenv("TELEGRAM_CHAT_ID", "")
+    ids = [part.strip() for part in raw.split(",") if part.strip()]
+    if not ids:
+        raise RuntimeError("Configure TELEGRAM_CHAT_ID ou TELEGRAM_CHAT_IDS nos Secrets.")
+    return ids
 
-    url = (
-        f"https://api.telegram.org/bot{token}/getUpdates?"
-        + urllib.parse.urlencode(parametros)
+
+def mensagem_novo_produto(product):
+    start = converter_data(product.get("inicio_utc"))
+    opening = start.strftime("%d/%m/%Y às %H:%M") if start else "Não informada"
+    return (
+        "🦊💙 ALERTA RAPOSA — NOVO PRODUTO!\n\n"
+        f"🎁 {product['nome']}\n"
+        f"⭐ Estrelas: {product.get('estrelas')}\n"
+        f"🕒 Abertura: {opening}\n"
+        f"👤 Limite por sócio: {product.get('limite_por_socio')}\n"
+        f"🆔 ID: {product['id']}"
     )
 
-    with urllib.request.urlopen(url, timeout=30) as resposta:
-        dados = json.loads(resposta.read().decode("utf-8"))
 
-    if not dados.get("ok"):
-        raise RuntimeError("Não foi possível consultar os comandos do Telegram.")
+def mensagem_abertura(product):
+    start = converter_data(product.get("inicio_utc"))
+    opening = start.strftime("%d/%m/%Y às %H:%M:%S") if start else "Não informada"
+    return (
+        "⏰🦊 ALERTA RAPOSA — ABERTURA EM ATÉ 30 MINUTOS!\n\n"
+        f"🎁 {product['nome']}\n"
+        f"⭐ Estrelas: {product.get('estrelas')}\n"
+        f"🕒 Abertura: {opening}\n"
+        f"🆔 ID: {product['id']}\n\nPrepare-se para o resgate!"
+    )
 
-    for update in dados.get("result", []):
-        estado["telegram_update_offset"] = update["update_id"] + 1
 
-        mensagem = update.get("message", {})
-        chat = mensagem.get("chat", {})
-        chat_id = str(chat.get("id", ""))
+def processar_snapshot(documents, state, first_run=False):
+    now = agora_brasilia()
+    products = []
+    for doc in documents:
+        product = extrair_produto(doc)
+        if product:
+            products.append(product)
 
-        if chat_id != chat_id_autorizado:
-            continue
+    known = set(state.get("known_ids", []))
+    opening_alerted = set(state.get("preopen_alerted", []))
+    starts = state.setdefault("starts_by_id", {})
+    new_products = []
 
-        texto = mensagem.get("text", "").split("@")[0].strip().lower()
+    for product in products:
+        product_id = product["id"]
+        start_raw = product.get("inicio_utc")
+        old_start = starts.get(product_id)
 
-        if texto in ("/ajuda", "/help"):
-            resposta = (
-                "🦊💙 ALERTA RAPOSA — COMANDOS\n\n"
-                "/status - Situação do monitor\n"
-                "/ultimos - Últimos produtos encontrados\n"
-                "/ajuda - Lista de comandos"
-            )
-
-        elif texto == "/status":
-                proximos = []
-
-                for produto in produtos:
-                    inicio = converter_data(produto["inicio_utc"])
-                    fim = converter_data(produto["fim_utc"])
-
-                    if inicio and inicio > agora and (fim is None or fim > agora):
-                        proximos.append(produto)
-
-                proximos.sort(key=lambda p: converter_data(p["inicio_utc"]))
-
-                if proximos:
-                    proximo = proximos[0]
-                    abertura = converter_data(proximo["inicio_utc"])
-                    proxima_linha = (
-                        f"🎁 Próxima abertura: {proximo['nome']}\n"
-                        f"🕒 {abertura.strftime('%d/%m/%Y às %H:%M')}"
-                    )
-                else:
-                    proxima_linha = "📅 Nenhuma abertura futura identificada."
-
-                resposta = (
-                    "🦊💙 ALERTA RAPOSA — STATUS\n\n"
-                    "✅ Monitor consultado nesta verificação.\n"
-                    f"🕒 Horário: {agora.strftime('%d/%m/%Y %H:%M:%S')}\n"
-                    f"🆕 Novos produtos encontrados nesta verificação: {len(novos)}\n"
-                    f"📦 Produtos cadastrados como ativos no Firestore: {len(produtos)}\n"
-                    f"{proxima_linha}\n\n"
-                    "☁️ Monitoramento pelo GitHub Actions."
+        if product_id not in known:
+            if not first_run:
+                enviar_telegram(mensagem_novo_produto(product))
+                new_products.append(product)
+            known.add(product_id)
+        elif old_start is not None and start_raw != old_start:
+            new_start = converter_data(start_raw)
+            if new_start and new_start > now:
+                enviar_telegram(
+                    "📅🦊 ALERTA RAPOSA — HORÁRIO ALTERADO!\n\n"
+                    f"🎁 {product['nome']}\n"
+                    f"🕒 Novo horário: {new_start.strftime('%d/%m/%Y às %H:%M:%S')}\n"
+                    f"🆔 ID: {product_id}"
                 )
+                opening_alerted.discard(product_id)
 
-        elif texto == "/ultimos":
-            recentes = sorted(
-                produtos,
-                key=lambda p: p.get("criado_em") or "",
-                reverse=True
-            )[:5]
+        starts[product_id] = start_raw
 
-            if recentes:
-                linhas = ["🦊💙 ÚLTIMOS PRODUTOS CADASTRADOS\n"]
+    for product in products:
+        product_id = product["id"]
+        start = converter_data(product.get("inicio_utc"))
+        end = converter_data(product.get("fim_utc"))
+        if (start and now < start <= now + timedelta(minutes=OPENING_REMINDER_MINUTES)
+                and product_id not in opening_alerted and (end is None or end > now)):
+            enviar_telegram(mensagem_abertura(product))
+            opening_alerted.add(product_id)
 
-                for produto in recentes:
-                    inicio = converter_data(produto.get("inicio_utc"))
-                    abertura = (
-                        inicio.strftime("%d/%m/%Y %H:%M")
-                        if inicio else "Não informada"
-                    )
+    state["known_ids"] = sorted(known)
+    state["preopen_alerted"] = sorted(opening_alerted)
+    state["starts_by_id"] = starts
+    state["products_snapshot"] = products
+    state["last_check"] = now.isoformat()
+    state["last_check_count"] = len(products)
+    return products, new_products
 
-                    linhas.append(
-                        f"🎁 {produto.get('nome')}\n"
-                        f"⭐ {produto.get('estrelas')} estrelas\n"
-                        f"🕒 Abertura: {abertura}\n"
-                    )
 
-                resposta = "\n".join(linhas)
-            else:
-                resposta = "Nenhum produto encontrado."
-
-        else:
-            continue
-
-        enviar = {
-            "chat_id": chat_id,
-            "text": resposta
-        }
-
-        requisicao = urllib.request.Request(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data=json.dumps(enviar).encode("utf-8"),
-            headers={"Content-Type": "application/json"}
+def texto_status(products, state):
+    now = agora_brasilia()
+    future = []
+    for product in products:
+        start = converter_data(product.get("inicio_utc"))
+        end = converter_data(product.get("fim_utc"))
+        if start and start > now and (end is None or end > now):
+            future.append((start, product))
+    future.sort(key=lambda item: item[0])
+    next_line = "📅 Nenhuma abertura futura identificada."
+    if future:
+        start, product = future[0]
+        next_line = (
+            f"🎁 Próxima abertura: {product['nome']}\n"
+            f"🕒 {start.strftime('%d/%m/%Y às %H:%M')}"
         )
+    last = state.get("last_check")
+    last_text = converter_data(last)
+    last_text = last_text.strftime("%d/%m/%Y %H:%M:%S") if last_text else "Ainda não consultado"
+    return (
+        "🦊💙 ALERTA RAPOSA — STATUS\n\n"
+        f"✅ Monitor ativo nesta execução.\n"
+        f"🕒 Última consulta: {last_text}\n"
+        f"📦 Produtos cadastrados como ativos: {len(products)}\n"
+        f"🆕 Novos produtos nesta última consulta: {state.get('last_new_count', 0)}\n"
+        f"{next_line}\n\n"
+        "☁️ Monitoramento pelo GitHub Actions."
+    )
 
-        with urllib.request.urlopen(requisicao, timeout=30) as retorno:
-            resultado = json.loads(retorno.read().decode("utf-8"))
 
-        if not resultado.get("ok"):
-            raise RuntimeError("Falha ao responder ao comando do Telegram.")
+def processar_comando(text, products, state):
+    command = text.strip().split()[0].split("@")[0].lower() if text.strip() else ""
+    if command in ("/ajuda", "/help", "/start"):
+        return (
+            "🦊💙 ALERTA RAPOSA — COMANDOS\n\n"
+            "/status - Situação do monitor\n"
+            "/ultimos - Cinco produtos cadastrados mais recentemente\n"
+            "/ajuda - Lista de comandos"
+        )
+    if command == "/status":
+        return texto_status(products, state)
+    if command == "/ultimos":
+        recent = sorted(products, key=lambda p: p.get("criado_em") or "", reverse=True)[:5]
+        if not recent:
+            return "Nenhum produto encontrado."
+        lines = ["🦊💙 ÚLTIMOS PRODUTOS CADASTRADOS\n"]
+        for product in recent:
+            start = converter_data(product.get("inicio_utc"))
+            opening = start.strftime("%d/%m/%Y %H:%M") if start else "Não informada"
+            lines.append(
+                f"🎁 {product.get('nome')}\n"
+                f"⭐ {product.get('estrelas')} estrelas\n"
+                f"🕒 Abertura: {opening}\n"
+            )
+        return "\n".join(lines)
+    return None
 
-        print(f"Comando respondido: {texto}")
+
+def telegram_get_updates(offset, wait_seconds=TELEGRAM_LONG_POLL_SECONDS):
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    params = {"timeout": int(wait_seconds), "allowed_updates": json.dumps(["message"])}
+    if offset is not None:
+        params["offset"] = offset
+    url = f"https://api.telegram.org/bot{token}/getUpdates?" + urllib.parse.urlencode(params)
+    result = http_json(url, timeout=int(wait_seconds) + 15)
+    if not result.get("ok"):
+        raise RuntimeError("Telegram não confirmou a consulta de mensagens.")
+    return result.get("result", [])
+
 
 def main():
-    agora = datetime.now(timezone.utc).astimezone(BRASILIA)
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise RuntimeError("Secret TELEGRAM_BOT_TOKEN não configurado.")
+    allowed_chats = set(get_chat_ids())
 
-    print("=" * 55)
-    print("       ALERTA RAPOSA - MONITOR DE PRODUTOS")
-    print("=" * 55)
-    print("Horário de Brasília:", agora.strftime("%d/%m/%Y %H:%M:%S"))
+    state = carregar_estado()
+    first_run = state is None
+    if state is None:
+        state = {}
+    # Compatibilidade com o histórico atual do Alerta Raposa.
+    state.setdefault("known_ids", [])
+    state.setdefault("immediate_alerted", [])
+    state.setdefault("preopen_alerted", [])
+    state.setdefault("ultimo_heartbeat", None)
+    state.setdefault("telegram_update_offset", None)
+    state.setdefault("starts_by_id", {})
 
-    documentos = consultar_firestore()
-    produtos = []
+    run_until = time.monotonic() + RUN_MINUTES * 60
+    next_product_check = 0
+    offset = state.get("telegram_update_offset")
+    products = state.get("products_snapshot", [])
+    last_heartbeat = state.get("ultimo_heartbeat")
 
-    for documento in documentos:
-        produto = extrair_produto(documento)
-
-        if produto:
-            inicio = converter_data(produto["inicio_utc"])
-            fim = converter_data(produto["fim_utc"])
-
-            produto["inicio_brasilia"] = (
-                inicio.isoformat() if inicio else None
-            )
-            produto["fim_brasilia"] = (
-                fim.isoformat() if fim else None
-            )
-
-            produtos.append(produto)
-
-    estado = carregar_estado()
-    primeira_execucao = estado is None
-
-    if primeira_execucao:
-        estado = {
-            "known_ids": [],
-            "immediate_alerted": [],
-            "preopen_alerted": []
-        }
-
-    estado.setdefault("known_ids", [])
-    estado.setdefault("immediate_alerted", [])
-    estado.setdefault("preopen_alerted", [])
-
-    conhecidos = set(estado["known_ids"])
-    alertas_imediatos = set(estado["immediate_alerted"])
-    alertas_abertura = set(estado["preopen_alerted"])
-    estado.setdefault("ultimo_heartbeat", None)
-
-    novos = []
-    futuros = []
-
-    for produto in produtos:
-        produto_id = produto["id"]
-        inicio = converter_data(produto["inicio_utc"])
-        fim = converter_data(produto["fim_utc"])
-
-        if inicio and inicio > agora and (fim is None or fim > agora):
-            futuros.append(produto)
-
-        if produto_id not in conhecidos:
-            if not primeira_execucao:
-                enviar_telegram(mensagem_novo_produto(produto))
-                alertas_imediatos.add(produto_id)
-                novos.append(produto)
-
-            conhecidos.add(produto_id)
-
-    # Aviso antecipado: quando faltar até 30 minutos para abrir.
-    for produto in produtos:
-        produto_id = produto["id"]
-        inicio = converter_data(produto["inicio_utc"])
-        fim = converter_data(produto["fim_utc"])
-
-        if not inicio or produto_id in alertas_abertura:
-            continue
-
-        faltam = inicio - agora
-
-        if timedelta(0) < faltam <= timedelta(minutes=30):
-            if fim is None or fim > agora:
-                enviar_telegram(mensagem_abertura(produto))
-                alertas_abertura.add(produto_id)
-
-    processar_comandos_telegram(produtos, estado, agora, novos)  
-    estado["known_ids"] = sorted(conhecidos)
-    estado["immediate_alerted"] = sorted(alertas_imediatos)
-    estado["preopen_alerted"] = sorted(alertas_abertura)
-
-    ultimo_heartbeat = estado.get("ultimo_heartbeat")
-
-    if ultimo_heartbeat:
+    if last_heartbeat:
         try:
-            ultimo_heartbeat = datetime.fromisoformat(ultimo_heartbeat)
+            last_heartbeat = datetime.fromisoformat(last_heartbeat)
         except (TypeError, ValueError):
-            ultimo_heartbeat = None
+            last_heartbeat = None
 
-    if (
-        ultimo_heartbeat is None
-        or agora - ultimo_heartbeat >= timedelta(minutes=40)
-    ):
-        mensagem = (
-            "🦊💙 ALERTA RAPOSA — MONITORAMENTO\n\n"
-            "✅ Execução concluída com sucesso.\n"
-            f"🕒 Última verificação: {agora.strftime('%d/%m/%Y às %H:%M:%S')}\n"
-            f"📦 Produtos ativos cadastrados: {len(produtos)}\n"
-            f"🆕 Novos produtos encontrados: {len(novos)}\n\n"
-            "🛡️ Monitoramento continua ativo!"
+    print(f"ALERTA RAPOSA 2.0 iniciado. Consulta a cada {POLL_SECONDS}s.")
+    print(f"Esta execução ficará ativa por aproximadamente {RUN_MINUTES} minutos.")
+
+    while time.monotonic() < run_until:
+        now_mono = time.monotonic()
+
+        if now_mono >= next_product_check:
+            try:
+                docs = consultar_firestore()
+                products, new_products = processar_snapshot(docs, state, first_run=first_run)
+                first_run = False
+                state.pop("firestore_error_notified", None)
+                state["last_new_count"] = len(new_products)
+                print(f"Consulta concluída: {len(docs)} documentos ativos; {len(products)} produtos.")
+                next_product_check = time.monotonic() + POLL_SECONDS
+                # Persistência local contínua; cache será salvo ao fim da execução.
+                salvar_estado(state)
+            except Exception as exc:
+                print(f"Falha na consulta dos produtos: {exc}")
+                if not state.get("firestore_error_notified"):
+                    try:
+                        enviar_telegram(
+                            "⚠️ ALERTA RAPOSA — FALHA NA CONSULTA\n\n"
+                            "Não consegui atualizar os produtos nesta tentativa. "
+                            "Vou tentar novamente automaticamente."
+                        )
+                        state["firestore_error_notified"] = True
+                        salvar_estado(state)
+                    except Exception as telegram_exc:
+                        print(f"Também não foi possível avisar pelo Telegram: {telegram_exc}")
+                next_product_check = time.monotonic() + POLL_SECONDS
+
+        now = agora_brasilia()
+        last_heartbeat = state.get("ultimo_heartbeat")
+        if last_heartbeat:
+            try:
+                last_heartbeat = datetime.fromisoformat(last_heartbeat)
+            except (TypeError, ValueError):
+                last_heartbeat = None
+        if last_heartbeat is None or now - last_heartbeat >= timedelta(minutes=HEARTBEAT_MINUTES):
+            heartbeat = (
+                "🦊💙 ALERTA RAPOSA — MONITORAMENTO\n\n"
+                "✅ Monitor em execução.\n"
+                f"🕒 Horário: {now.strftime('%d/%m/%Y às %H:%M:%S')}\n"
+                f"📦 Produtos cadastrados como ativos: {len(products)}\n"
+                f"🆕 Novos produtos na última consulta: {state.get('last_new_count', 0)}\n\n"
+                "🛡️ Monitoramento continua ativo!"
+            )
+            try:
+                enviar_telegram(heartbeat)
+                state["ultimo_heartbeat"] = now.isoformat()
+                salvar_estado(state)
+            except Exception as exc:
+                print(f"Falha ao enviar heartbeat; haverá nova tentativa no próximo ciclo: {exc}")
+
+        # Long polling: o bot recebe comandos sem esperar a próxima consulta de produtos.
+        wait_seconds = min(
+            TELEGRAM_LONG_POLL_SECONDS,
+            max(1, int(run_until - time.monotonic())),
+            max(1, int(next_product_check - time.monotonic())),
         )
+        try:
+            updates = telegram_get_updates(offset, wait_seconds)
+            for update in updates:
+                offset = update["update_id"] + 1
+                state["telegram_update_offset"] = offset
+                message = update.get("message") or {}
+                chat_id = str((message.get("chat") or {}).get("id", ""))
+                if chat_id not in allowed_chats:
+                    continue
+                text = message.get("text") or ""
+                response = processar_comando(text, products, state)
+                if response:
+                    enviar_telegram(response, [chat_id])
+            if updates:
+                salvar_estado(state)
+        except Exception as exc:
+            print(f"Falha ao consultar/responder Telegram: {exc}")
+            time.sleep(3)
 
-        enviar_telegram(mensagem)
-        estado["ultimo_heartbeat"] = agora.isoformat()
-    salvar_estado(estado)
-
-    with OUTPUT_FILE.open("w", encoding="utf-8") as arquivo:
-        json.dump(produtos, arquivo, ensure_ascii=False, indent=2)
-
-    print(f"\nDocumentos consultados: {len(documentos)}")
-    print(f"Produtos ativos na seção Produtos: {len(produtos)}")
-    print(f"Novos IDs nesta execução: {len(novos)}")
-    print(f"Produtos com abertura futura: {len(futuros)}")
-
-    if primeira_execucao:
-        print("\nPrimeira execução: cadastro inicial do histórico.")
-        print("Nenhum alerta antigo foi enviado.")
-
-    print("\n========== PRODUTOS COM ABERTURA FUTURA ==========")
-
-    for produto in futuros:
-        inicio = converter_data(produto["inicio_utc"])
-
-        print("\n----------------------------------------")
-        print("Produto:", produto["nome"])
-        print("ID:", produto["id"])
-        print("Estrelas:", produto["estrelas"])
-        print("Abertura:", inicio.strftime("%d/%m/%Y %H:%M:%S"))
-        print("Limite por sócio:", produto["limite_por_socio"])
-        print("Quantidade cadastrada:", produto["quantidade_cadastrada"])
-
-    print("\nHistórico atualizado em:", STATE_FILE)
-    print("Diagnóstico salvo em:", OUTPUT_FILE)
+    salvar_estado(state)
+    with OUTPUT_FILE.open("w", encoding="utf-8") as file:
+        json.dump(products, file, ensure_ascii=False, indent=2)
+    print("Execução contínua encerrada normalmente.")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as erro:
-        print("ERRO NO MONITOR:", str(erro))
-        raise
+    main()
