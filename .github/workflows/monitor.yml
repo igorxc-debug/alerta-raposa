@@ -1,24 +1,26 @@
-
-name: Alerta Raposa - Monitor
+name: Alerta Raposa 2.0 - Monitor contínuo
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/20 * * * *"
+    # Agendamento de segurança caso a cadeia de execuções seja interrompida.
+    - cron: "17 * * * *"
 
 permissions:
-  contents: write
+  contents: read
+  actions: write
 
 concurrency:
-  group: alerta-raposa-monitor
+  group: alerta-raposa-monitor-continuo
   cancel-in-progress: false
 
 jobs:
   monitor:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
-      - name: Baixar codigo
+      - name: Baixar código
         uses: actions/checkout@v4
 
       - name: Configurar Python
@@ -26,30 +28,35 @@ jobs:
         with:
           python-version: "3.12"
 
-      
+      - name: Restaurar histórico
+        uses: actions/cache/restore@v4
+        with:
+          path: data/seen_rewards.json
+          key: alerta-raposa-estado-${{ github.run_id }}
+          restore-keys: |
+            alerta-raposa-estado-
 
-      - name: Executar monitor
+      - name: Executar monitor contínuo
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Para adicionar o segundo usuário futuramente, crie TELEGRAM_CHAT_IDS
+          # como Secret com os IDs separados por vírgula.
+          TELEGRAM_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_IDS }}
+          INTERVALO_CONSULTA_SEGUNDOS: "60"
+          DURACAO_MINUTOS: "28"
         run: python monitor.py
 
-      - name: Preservar historico de produtos
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/seen_rewards.json
-          if ! git diff --cached --quiet; then
-            git commit -m "Atualiza historico de produtos"
-            git push
-          else
-            echo "Historico sem alteracoes."
-          fi
-
-      - name: Salvar diagnostico
+      - name: Salvar histórico
         if: always()
-        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        uses: actions/cache/save@v4
         with:
-          name: diagnostico-reward
-          path: diagnostico_reward.json
-          if-no-files-found: ignore
+          path: data/seen_rewards.json
+          key: alerta-raposa-estado-${{ github.run_id }}
+
+      - name: Iniciar próxima execução
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run monitor.yml --repo "${{ github.repository }}" --ref main
