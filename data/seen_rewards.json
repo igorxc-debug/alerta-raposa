@@ -410,7 +410,8 @@
   ],
   "immediate_alerted": [],
   "preopen_alerted": [
-    "01tSG00000V3rIr"
+    "01tSG00000V3rIr",
+    "01tSG00000V3ySP"
   ],
   "telegram_update_offset": 255257020,
   "ultimo_heartbeat": "2026-12-21T21:49:29.361084-03:00"
