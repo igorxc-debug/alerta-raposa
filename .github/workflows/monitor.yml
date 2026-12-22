@@ -2,10 +2,7 @@ name: Alerta Raposa 2.0 - Monitor contínuo
 
 on:
   workflow_dispatch:
-  schedule:
-    # Agendamento de segurança caso a cadeia de execuções seja interrompida.
-    - cron: "17 * * * *"
-
+ 
 permissions:
   contents: read
   actions: write
